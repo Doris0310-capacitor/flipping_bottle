@@ -1,0 +1,530 @@
+# "o" 抓子開 (我後來把這裡改成v)
+# "c" 抓子關
+# "b" run_motor_slow_reverse
+# "space" throw
+
+import time
+import pigpio
+import math
+import threading
+import numpy as np
+import smbus2 
+from datetime import datetime
+import pandas as pd
+import matplotlib.pyplot as plt
+import sys
+import tty
+import termios
+
+# --- 鍵盤輸入設定 (Linux/Raspberry Pi) ---
+def getch():
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setraw(sys.stdin.fileno())
+        ch = sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    return ch
+# 274.482
+# omega{omega}_{angle_stop}_{timestamp}.xlsx
+# --- 爪子參數 ---
+CLAW_GPIO_PIN = 24         # 爪子伺服馬達 BCM pin
+MIN_US   = 500             # 0° 對應脈寬 (µs)
+# MID_US   = 1500            # 中立 1500 µs      
+MAX_US   = 1500            # 90° 對應脈寬 (µs)
+
+# --- 馬達參數 ---
+STEPS_PER_REV = 1600       # 每轉步數（microstep模式）
+ENA_PIN = 22
+DIR_PIN = 27
+STEP_PIN = 13
+DUTY = 500000              # 50% duty cycle
+# omega = 10.3
+omega = 11
+# ------ AS5600/I2C -----
+bus = smbus2.SMBus(1)
+AS5600_ADDR = 0x36
+
+# --- 數據記錄列表 ---
+data_log = []
+start_time_ns = None
+prev_angle = None
+prev_time_ns = None
+
+
+# 馬達停止後，繼續記錄一小段時間
+stop_record_duration = 0
+
+# 設定觸發角度（可根據需求調整）
+angle_throw = 35
+angle_stop = 175
+target_delta = 82.0
+
+t_s_data = []
+angle_data = []
+rpm_data = []
+throw_time_s = None
+
+print(f"設定角速度 omega: {omega}")
+
+#  ---- AS5600讀角度 -----
+def read_angle(init = 0):
+    """讀取 AS5600 角度 (0~360 度)"""
+    try:
+        data = bus.read_i2c_block_data(AS5600_ADDR, 0x0E, 2)
+        angle = ((data[0] << 8) | data[1]) & 0x0FFF
+        degree = angle * 360.0 / 4096.0 
+        degree_corr = degree - init
+        return degree_corr
+    except Exception as e:
+        print(f"I2C Read Error: {e}")
+        return 0
+
+def shortest_signed_delta_deg(curr, prev):
+    """回傳 (-180, 180] 範圍內的最短有號角差"""
+    return ((curr - prev + 180.0) % 360.0) - 180.0
+
+    
+def log_angle_rpm(initial_angle, throw=False):
+    """讀取角度並計算 RPM（修正版）"""
+    global prev_angle, prev_time_ns, start_time_ns, throw_time_s
+    
+    current_time_ns = time.perf_counter_ns()
+    current_angle = read_angle(initial_angle)
+
+    if prev_angle is not None and prev_time_ns is not None:
+        dt = (current_time_ns - prev_time_ns) * 1e-9
+        if dt > 0:
+            ddeg = shortest_signed_delta_deg(current_angle, prev_angle)
+            deg_s = ddeg / dt
+            # 修正 RPM 計算
+            rpm = (deg_s * 60) / 360  # 或 deg_s / 6
+            omega_data = rpm*((np.pi)/30)
+            t_s = (current_time_ns - start_time_ns) * 1e-9
+
+            entry = {
+                't_s': t_s,
+                'angle_deg': current_angle,
+                'omega': omega_data  # 這裡統一用 omega_rpm
+            }
+
+            if throw:
+                entry['throw'] = 'yes'
+                if throw_time_s is None:
+                    throw_time_s = t_s
+
+            data_log.append(entry)
+    
+    prev_angle = current_angle
+    prev_time_ns = current_time_ns
+
+
+def angle_to_us(angle_deg):
+    """把 0 ~ 90° 映射到 MIN_US ~ MAX_US"""
+    if angle_deg < 0:
+        angle_deg = 0
+    if angle_deg > 90:
+        angle_deg = 90
+    return int(MIN_US + (MAX_US - MIN_US) * (angle_deg / 90.0))
+
+
+# --- 爪子開啟 ---
+def open_claw(pi):
+    """爪子開啟（0° -> 10°）"""
+    print(">>> 正在開啟爪子...")
+    for ang in range(0, 10, 2):
+        us = angle_to_us(ang)
+        pi.set_servo_pulsewidth(CLAW_GPIO_PIN, us)
+        time.sleep(0.000001)
+    print(">>> 爪子已開啟")
+
+# --- 爪子關閉 ---
+def close_claw(pi):
+    """爪子關閉（0° -> 190°）"""
+    print(">>> 正在關閉爪子...")
+    for ang in range(0, 100, 2):
+        us = angle_to_us(ang)
+        pi.set_servo_pulsewidth(CLAW_GPIO_PIN, us)
+        time.sleep(0.001)
+    print(">>> 爪子已關閉")
+
+# --- 抓瓶子前的馬達轉 ---
+def run_motor_slow(pi, start_angle, target_delta, omega_rad_s = 5.0):
+    """順時針轉90度"""
+    print(f">>> 馬達正轉 (順時針) 開始... 目標 Delta: {target_delta}")
+    
+    # 設定方向
+    pi.write(DIR_PIN, 0)
+    
+    # 啟動硬體 PWM
+    freq = (omega_rad_s / (2 * math.pi)) * STEPS_PER_REV
+    pi.hardware_PWM(STEP_PIN, int(freq), DUTY)
+    
+    try:
+        while True:
+            curr = read_angle(start_angle)
+            # 計算已轉過的角度（順時針：curr - start_angle）
+            progress = np.abs(curr)
+            # 檢查是否達到目標角度
+            if progress >= target_delta:
+                pi.hardware_PWM(STEP_PIN, 0, 0)
+                # print("run_motor_slow_at_angle",progress)
+                break
+            
+    finally:
+        pi.hardware_PWM(STEP_PIN, 0, 0)
+        print(">>> 馬達正轉完成")
+
+
+def run_motor_slow_reverse(pi, start_angle, target_delta,omega_rad_s = 5.0):
+    """逆時針轉90度"""
+    print(f">>> 馬達反轉 (逆時針) 開始... 目標 Delta: {target_delta}")
+    
+    # 設定方向（反轉）
+    pi.write(DIR_PIN, 1)
+    # 啟動硬體 PWM
+    freq = (omega_rad_s / (2 * math.pi)) * STEPS_PER_REV
+    pi.hardware_PWM(STEP_PIN, int(freq), DUTY)
+    t0 = time.time()
+    
+    try:
+        while True:
+            curr = read_angle(start_angle)
+            
+            # 計算已轉過的角度（逆時針：start_angle - curr）
+            progress = np.abs(curr)
+            
+            # 安全逾時
+            timeout = (target_delta / (omega_rad_s * 180 / math.pi))*30
+            if time.time() - t0 > timeout:
+                pi.hardware_PWM(STEP_PIN, 0, 0)
+                print("Reverse timeout")
+                break
+            
+            # 檢查是否達到目標角度
+            if progress <= 0.15:
+                pi.hardware_PWM(STEP_PIN, 0, 0)
+                break
+            
+    finally:
+        pi.hardware_PWM(STEP_PIN, 0, 0)
+        print(">>> 馬達反轉完成")
+        
+        
+def motor_move_continuous(pi, omega, angle_throw, angle_stop, initial_angle, sample_interval=0):
+    print(">>> 3... 2... 1... 投擲程序啟動！")
+    global start_time_ns, prev_time_ns, prev_angle
+
+    # 重置時間和記錄，確保從這一刻開始記錄
+    start_time_ns = time.perf_counter_ns()
+    prev_time_ns = start_time_ns
+    prev_angle = read_angle(initial_angle)
+    
+    # 設定方向
+    pi.write(DIR_PIN, 0)
+
+    # 計算並啟動馬達
+    freq = (omega / (2 * math.pi)) * STEPS_PER_REV
+    pi.hardware_PWM(STEP_PIN, int(freq), DUTY)
+    
+    claw_opened = False  # 記錄爪子是否已開啟
+    current_angle = 0
+    
+    try:
+        while True:
+            # 讀取當前角度
+            current_angle = read_angle(initial_angle)
+            
+            # 轉了多少
+            progress = np.abs(current_angle)
+            log_angle_rpm(initial_angle)
+            
+            # 檢查是否達到開啟爪子的角度
+            if (not claw_opened) and progress >= angle_throw:
+                open_claw(pi)
+                print(f"丟 (角度: {progress:.2f})")
+                log_angle_rpm(initial_angle, throw = True)
+                claw_opened = True
+                
+            # 檢查是否達到停止馬達的角度
+            if progress >= angle_stop:
+                log_angle_rpm(initial_angle, throw = True)
+                pi.hardware_PWM(STEP_PIN, 0, 0)
+                break
+            
+    finally:
+        print(">>> 投擲結束")
+        print("最終角度:", current_angle)
+
+
+# --- 馬達轉回初始位置（不記錄數據）---
+def return_to_initial(pi, initial_angle, current_angle, omega_return=5.0, tol_deg=1.0):
+    print(">>> 正在返回初始位置...")
+   
+    # 設定方向（反轉）
+    pi.write(DIR_PIN, 1)
+    # 啟動硬體 PWM
+    freq = (omega_return / (2 * math.pi)) * STEPS_PER_REV
+    pi.hardware_PWM(STEP_PIN, int(freq), DUTY)
+    t0 = time.time()
+    
+    try:
+        while True:
+            curr = read_angle(initial_angle)
+            
+            # 計算已轉過的角度（逆時針：start_angle - curr）
+            progress = np.abs(curr)
+            
+            # 安全逾時
+            timeout = (target_delta / (omega_return * 180 / math.pi))*30
+            if time.time() - t0 > timeout:
+                pi.hardware_PWM(STEP_PIN, 0, 0)
+                print("return_to_initial_timeout")
+                break
+            
+            # 檢查是否達到目標角度
+            if progress <= 0.10:
+                pi.hardware_PWM(STEP_PIN, 0, 0)
+                break
+            
+    finally:
+        pi.hardware_PWM(STEP_PIN, 0, 0)
+        print(">>> 已回到初始位置")
+
+
+def stepper_motor_setting(pi):
+    # 設定爪子伺服馬達
+    pi.set_mode(CLAW_GPIO_PIN, pigpio.OUTPUT)
+    
+    # 設定步進馬達腳位
+    pi.set_mode(STEP_PIN, pigpio.OUTPUT)
+    pi.set_mode(DIR_PIN, pigpio.OUTPUT)
+    pi.set_mode(ENA_PIN, pigpio.OUTPUT)
+    pi.write(ENA_PIN, 0)  # Enable
+    pi.write(DIR_PIN, 0)  # 設定方向
+
+
+def save_to_excel(data_log, avg_omega=None, filename=None):
+    """將記錄的數據儲存為 Excel 檔案（改進版）"""
+    if not data_log:
+        print("沒有數據可儲存")
+        return None
+
+    if filename is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"angle_throw{angle_throw}_{timestamp}.xlsx"
+    
+    # 主數據
+    df = pd.DataFrame(data_log)
+    
+    # 計算丟出前的平均 RPM
+    avg_rpm = calculate_avg_rpm_before_throw(data_log)
+    
+    # 使用 ExcelWriter 儲存多個工作表
+    try:
+        with pd.ExcelWriter(filename, engine='openpyxl') as writer:
+            # 工作表1：原始數據
+            df.to_excel(writer, index=False, sheet_name='data')
+            
+            # 工作表2：實驗參數
+            info_data = {
+                '參數': ['角速度(rad/s)', '觸發角度(度)', '停止角度(度)', '丟出前平均omega', ],
+                '數值': [omega, angle_throw, angle_stop, avg_rpm if avg_rpm else 'N/A']
+            }
+            if throw_time_s is not None:
+                info_data['參數'].append('丟出時間(秒)')
+                info_data['數值'].append(throw_time_s)
+            
+            info_df = pd.DataFrame(info_data)
+            info_df.to_excel(writer, index=False, sheet_name='info')
+        
+        print(f"數據已儲存至：{filename}")
+    except Exception as e:
+        print(f"儲存 Excel 失敗: {e}")
+        return None
+
+def calculate_avg_rpm_before_throw(data_log):
+    """計算從開始到丟出這段時間內 RPM 絕對值的平均"""
+    if len(data_log) == 0:
+        return None
+    
+    rpm_values = []
+    
+    for entry in data_log:
+        if 'throw' in entry and entry['throw'] == 'yes':
+            break
+        
+        if 'omega' in entry:
+            rpm_values.append(abs(entry['omega']))
+    
+    if len(rpm_values) > 0:
+        avg_rpm = np.mean(rpm_values)
+        return avg_rpm
+    else:
+        return None
+
+
+def avg_abs_rpm_before_throw(data_log):
+    rpm_vals = []
+    for entry in data_log:
+        if entry.get('throw') == 'yes':
+            break
+        if 'omega' in entry:
+            rpm_vals.append(abs(entry['omega']))
+
+    if len(rpm_vals) == 0:
+        return None
+
+    return sum(rpm_vals) / len(rpm_vals)
+
+def plot_rpm_vs_time(data_log, excel_filename=None):
+    """繪製 RPM 對時間的圖表"""
+    if len(data_log) == 0:
+        return
+    
+    # 準備數據
+    df = pd.DataFrame(data_log)
+    t_s = df['t_s'].values
+    rpm = np.abs(df['omega'].values) 
+    
+    # 建立圖表
+    plt.figure(figsize=(12, 6))
+    plt.plot(t_s, rpm, 'b-', linewidth=1.5, label='RPM')
+    plt.xlabel('Time (s)', fontsize=12)
+    plt.ylabel('RPM', fontsize=12)
+    plt.title('RPM vs Time', fontsize=14, fontweight='bold')
+    plt.grid(True, alpha=0.3)
+    plt.legend(fontsize=10)
+    plt.tight_layout()
+    
+    # 儲存圖片
+    if excel_filename:
+        plot_filename = excel_filename.replace('.xlsx', '.png')
+    else:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        plot_filename = f"rpm_plot_{timestamp}_{omega}.png"
+   
+    try:
+        plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
+        print(f"圖表已儲存至：{plot_filename}")
+        # plt.show() # 如果是 SSH 遠端，可能需要註解這行
+    except Exception as e:
+        print(f"繪圖失敗: {e}")
+    
+    plt.close()
+    
+def main():
+    global start_time_ns, prev_angle, prev_time_ns
+    
+    # 初始化 pigpio
+    pi = pigpio.pi()
+    if not pi.connected:
+        raise RuntimeError("pigpio daemon 未啟動：請先執行 `sudo pigpiod`")
+
+    try:
+        # 讀取初始角度
+        # initial_angle = read_angle()
+        initial_angle = 274.482421875
+        print(f"初始角度設定: {initial_angle}, 感測器讀值: {read_angle(initial_angle)}")
+        
+        # 設定步進馬達和爪子伺服馬達
+        stepper_motor_setting(pi)
+        
+        # --- 自動化流程 1: 馬達先慢速轉動定位 ---
+        print("\n--- 階段 1: 自動定位 ---")
+        run_motor_slow(pi, initial_angle, target_delta)
+        
+        # --- 階段 2: 鍵盤控制迴圈 ---
+        print("\n" + "="*40)
+        print("       進入鍵盤控制模式")
+        print("="*40)
+        print("  [o]   : 開啟爪子 (Open)")
+        print("  [c]   : 關閉爪子 (Close)")
+        print("  [b]   : 馬達反轉 (Back / Reverse)")
+        print(" [空白] : 開始投擲 (Continuous Move) -> 結束記錄")
+        print("  [q]   : 退出程式")
+        print("="*40)
+
+        while True:
+            key = getch() # 等待按鍵
+            
+            if key == 'o':
+                print("\n[指令] 開啟爪子")
+                open_claw(pi)
+                
+            elif key == 'c':
+                print("\n[指令] 關閉爪子")
+                close_claw(pi)
+                
+            elif key == 'b':
+                print("\n[指令] 馬達反轉")
+                # 重新讀取角度以確保安全
+                current_angle_now = read_angle(initial_angle)
+                run_motor_slow_reverse(pi, initial_angle, target_delta)
+                
+            elif key == ' ':
+                print("\n[指令] 執行投擲程序 (Motor Move Continuous)")
+                
+                # 執行連續轉動與投擲
+                motor_move_continuous(
+                    pi, 
+                    omega=omega,
+                    angle_throw=angle_throw,
+                    angle_stop=angle_stop,
+                    initial_angle=initial_angle,
+                    sample_interval=0.005
+                )
+                
+                # 投擲後的延遲記錄
+                start = time.monotonic()
+                while True:
+                    elapsed = time.monotonic() - start
+                    if elapsed >= stop_record_duration:
+                        break
+                    log_angle_rpm(initial_angle)
+                    time.sleep(0.005)
+                
+                print("數據記錄完成，跳出控制迴圈。")
+                break # 跳出 while 迴圈去存檔
+            
+            elif key == 'q':
+                print("\n使用者取消，正在退出...")
+                return # 直接結束程式
+            
+            # 避免 CPU 佔用過高 (其實 getch 會 block，所以還好，但加個小延遲無妨)
+            time.sleep(0.01)
+
+        # --- 階段 3: 善後與存檔 ---
+        time.sleep(0.5)
+        
+        # 讀取當前角度並轉回初始位置
+        current_angle = read_angle(initial_angle)
+        return_to_initial(pi, initial_angle, current_angle)
+        
+        # 計算平均 RPM 和平均角速度
+        avg_rpm = avg_abs_rpm_before_throw(data_log)
+        avg_omega = avg_rpm * (np.pi / 30) if avg_rpm else None
+        print(f"\n丟出前平均 RPM: {avg_rpm}")
+
+        
+        # 儲存數據到 Excel
+        # excel_filename = save_to_excel(data_log, avg_omega=avg_omega)
+        
+        # 繪製 RPM vs Time 圖表
+        # plot_rpm_vs_time(data_log, excel_filename)
+        
+    except KeyboardInterrupt:
+        print("\n程式強制終止")
+    except Exception as e:
+        print(f"\n發生錯誤: {e}")
+    finally:
+        # 清理：停止所有訊號
+        print("關閉 GPIO...")
+        pi.set_servo_pulsewidth(CLAW_GPIO_PIN, 0)
+        pi.hardware_PWM(STEP_PIN, 0, 0)
+        pi.stop()
+
+if __name__ == "__main__":
+    main()
